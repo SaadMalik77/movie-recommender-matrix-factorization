@@ -55,6 +55,7 @@ src/
   check_simulation.py  simulation test: truth, library, sample size, stress test, assumptions
   run_real.py          MovieLens: baselines, ALS for every (k, λ), library check, assumptions
   assumptions.py       checks of the model's assumptions, shared by the two scripts above
+  recommend.py         demo: top-N movie recommendations for two users, ALS against the bias baseline
   load_data.py         loads and describes MovieLens 100K, saves the data plots
   simulation.py        the first simulation check of the derivations (kept for reference)
 data/      dataset goes here (not committed to Git)
@@ -94,6 +95,8 @@ Run every script from the repository root. Figures are saved to `figures/`.
 python src/small_example.py      # 3 × 3 worked example of ALS, exact fractions (under 1 s)
 python src/check_simulation.py   # simulation test of all three methods (about 15 s)
 python src/run_real.py           # MovieLens: all three methods and every check (about 2 minutes)
+python src/recommend.py          # demo: recommendations for two users (about 10 s)
+python src/recommend.py --users 1 42   # the same for users you choose
 python src/load_data.py          # describe MovieLens 100K and save the data plots
 python src/simulation.py         # the first simulation check of the derivations
 ```
