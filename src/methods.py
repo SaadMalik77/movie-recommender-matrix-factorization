@@ -3,7 +3,9 @@ From-scratch functions for the matrix-factorization recommender, one function pe
 step of each method in the report:
   Method 1  the bias baseline  r̂_ui = µ + b_u + c_i          (Proposition 6)
   Method 2  alternating least squares (ALS)                   (Propositions 1, 2, Theorem 4)
+  Method 2b ALS with user and movie biases  r̂_ui = µ + b_u + c_i + u_uᵀv_i
   Method 3  truncated SVD of the filled matrix, power iteration (Proposition 5)
+  Baseline  user-based k-nearest neighbours
 plus the 95% confidence interval for the test RMSE (Proposition 8).
 
 Notation (as in the report):
@@ -145,6 +147,118 @@ def my_als(R, mask, k, lam, iters=50, seed=0, tol=0.0, scale=0.1):
 def my_predict(U, V, mu=0, clip=None):
     P = mu + U @ V.T
     return P if clip is None else np.clip(P, *clip)
+
+
+# ---------------------------------------------------------------------------
+# Method 2b: ALS with user and movie biases
+# ---------------------------------------------------------------------------
+
+# The objective:
+#   J_b(U, V, b, c) = Σ_{(u,i)∈Ω} (r_ui − µ − b_u − c_i − u_uᵀ v_i)²
+#                     + λ (‖U‖_F² + ‖V‖_F²) + λ_b (‖b‖² + ‖c‖²)
+def my_objective_biased(R, mask, mu, U, V, b, c, lam, lam_b, parts=False):
+    E = R - mu - b[:, None] - c[None, :] - U @ V.T
+    sse = np.sum(E[mask] ** 2)
+    penalty = lam * (np.sum(U ** 2) + np.sum(V ** 2)) + lam_b * (b @ b + c @ c)
+    return (sse + penalty, sse, penalty) if parts else sse + penalty
+
+
+# User step, with V and c fixed. For every user u, x_u = (u_u, b_u) ∈ R^{k+1} solves
+#   (F_uᵀ F_u + Λ) x_u = F_uᵀ y_u,
+#   F_u = [V_u  1]  (one row per movie u rated),   y_u = r_u − µ − c_(I_u),
+#   Λ = diag(λ, …, λ, λ_b).
+# This is the plain ALS update (Proposition 1) with a constant 1 appended to each
+# movie vector, so that b_u is fitted as one more coefficient of the same system.
+def my_update_U_biased(R, mask, mu, V, c, lam, lam_b):
+    m, k = R.shape[0], V.shape[1]
+    F_all = np.hstack([V, np.ones((V.shape[0], 1))])
+    pen = np.r_[np.full(k, lam), lam_b]              # diagonal of Λ
+    U, b = np.empty((m, k)), np.empty(m)
+    for u in range(m):
+        I_u = mask[u]                                 # movies rated by user u
+        G, h = my_normal_equations(F_all[I_u], R[u, I_u] - mu - c[I_u], pen)
+        x = my_gauss_solve(G, h)
+        U[u], b[u] = x[:k], x[k]
+    return U, b
+
+
+# Movie step, with U and b fixed: the user step applied to Rᵀ, so each movie solves
+#   ([U_i 1]ᵀ[U_i 1] + Λ) (v_i, c_i) = [U_i 1]ᵀ (r_(i) − µ − b_(𝒰_i)).
+def my_update_V_biased(R, mask, mu, U, b, lam, lam_b):
+    return my_update_U_biased(R.T, mask.T, mu, U, b, lam, lam_b)
+
+
+# Run: µ = mean of the known ratings, b = c = 0, small random U and V (seed), then
+# alternate the two steps. Stops after `iters` sweeps or when one sweep lowers J_b
+# by less than tol × J_b; an increase of J_b after any half-step is an error.
+# λ_b = λ unless given. Returns µ, U, V, b, c and J_b after every half-step.
+def my_als_biased(R, mask, k, lam, lam_b=None, iters=50, seed=0, tol=1e-5, scale=0.1):
+    lam_b = lam if lam_b is None else lam_b
+    m, n = R.shape
+    mu = R[mask].mean()
+    U, V = my_init_factors(m, n, k, seed, scale)
+    b, c = np.zeros(m), np.zeros(n)
+    J_hist = [my_objective_biased(R, mask, mu, U, V, b, c, lam, lam_b)]
+    for _ in range(iters):
+        J_start = J_hist[-1]
+        U, b = my_update_U_biased(R, mask, mu, V, c, lam, lam_b)
+        J_hist.append(my_objective_biased(R, mask, mu, U, V, b, c, lam, lam_b))
+        V, c = my_update_V_biased(R, mask, mu, U, b, lam, lam_b)
+        J_hist.append(my_objective_biased(R, mask, mu, U, V, b, c, lam, lam_b))
+        for a, z in ((J_hist[-3], J_hist[-2]), (J_hist[-2], J_hist[-1])):
+            if z > a + 1e-9 * abs(a):
+                raise RuntimeError(f"J_b increased from {a} to {z}")
+        if tol > 0 and J_start - J_hist[-1] <= tol * J_start:
+            break
+    return mu, U, V, b, c, np.array(J_hist)
+
+
+# Predict:  r̂_ui = µ + b_u + c_i + u_uᵀ v_i,  clipped to [lo, hi] when clip = (lo, hi).
+def my_predict_biased(mu, U, V, b, c, clip=None):
+    P = mu + b[:, None] + c[None, :] + U @ V.T
+    return P if clip is None else np.clip(P, *clip)
+
+
+# ---------------------------------------------------------------------------
+# Baseline: user-based k-nearest neighbours
+# ---------------------------------------------------------------------------
+
+# Similarity of users u and v, over the movies both rated, with each user's ratings
+# centred by their own mean µ_u (c_ui = r_ui − µ_u) and shrunk towards 0 when they
+# share few movies (n_uv co-rated movies, shrinkage β):
+#   s_uv = Σ_{i∈I_u∩I_v} c_ui c_vi / √(Σ_{i∈I_u∩I_v} c_ui² · Σ_{i∈I_u∩I_v} c_vi²) · n_uv / (n_uv + β)
+# All m × m similarities at once with matrix products (C = centred ratings, 0 if unknown).
+def my_user_similarity(R, mask, beta=10.0):
+    Mf = mask.astype(float)
+    cnt = Mf.sum(axis=1)
+    mu_u = np.where(cnt > 0, (R * Mf).sum(axis=1) / np.maximum(cnt, 1), R[mask].mean())
+    C = np.where(mask, R - mu_u[:, None], 0.0)
+    S2 = C ** 2
+    num = C @ C.T
+    den = np.sqrt((S2 @ Mf.T) * (Mf @ S2.T))
+    n_uv = Mf @ Mf.T
+    ok = den > 0                                      # users who share a rated movie
+    sim = np.zeros_like(num)
+    sim[ok] = num[ok] / den[ok] * n_uv[ok] / (n_uv[ok] + beta)
+    np.fill_diagonal(sim, 0.0)
+    return mu_u, C, sim
+
+
+# Predict r̂_ui for given (user, movie) pairs from the K users most similar to u who
+# rated movie i, keeping those with s_uv > 0:
+#   r̂_ui = µ_u + Σ_v s_uv c_vi / Σ_v s_uv ;   no such user → µ_u.
+def my_knn_predict(users, items, mu_u, C, mask, sim, K, clip=None):
+    raters = [np.flatnonzero(mask[:, i]) for i in range(mask.shape[1])]
+    out = np.empty(len(users))
+    for t, (u, i) in enumerate(zip(users, items)):
+        v = raters[i]
+        s = sim[u, v]
+        if len(v) > K:
+            keep = np.argpartition(-s, K - 1)[:K]
+            v, s = v[keep], s[keep]
+        pos = s > 0
+        out[t] = mu_u[u] + (s[pos] @ C[v[pos], i]) / s[pos].sum() if pos.any() else mu_u[u]
+    return out if clip is None else np.clip(out, *clip)
 
 
 # ---------------------------------------------------------------------------
